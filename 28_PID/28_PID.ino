@@ -18,41 +18,42 @@
 /////////////////////////////////////////////////////////////////////////
 
 // EMA filter configuration for the IR distance sensor
-#define _EMA_ALPHA 0.4    // EMA weight of new sample (range: 0 to 1)
+#define _EMA_ALPHA 0.45   // EMA weight of new sample (range: 0 to 1)
                           // Setting EMA to 1 effectively disables EMA filter
 
 // Servo adjustment - Set _DUTY_MAX, _NEU, _MIN with your own numbers
 #define _DUTY_MAX 2200 // rail end lowest (ball rolls away from the sensor)
-#define _DUTY_NEU 1400 // roughly level
-#define _DUTY_MIN 600  // rail end highest (ball rolls toward the sensor)
+#define _DUTY_NEU 1480 // roughly level
+#define _DUTY_MIN 900  // rail end highest (ball rolls toward the sensor)
 
-#define _SERVO_ANGLE_DIFF  144  // |D - E| degree: (2200 - 600) us * 0.09 deg/us
-#define _SERVO_SPEED       450  // servo speed (deg/s) -> 100 us per 20 ms step
+#define _SERVO_ANGLE_DIFF  81   // Replace with |D - E| degree
+#define _SERVO_SPEED       750  // servo speed (deg/s) -> 240 us per 20 ms step
 
 // PID parameters
-#define _KP 15.0  // proportional gain (us per mm)
-#define _KD 800.0 // derivative gain (us per mm/sample)
-#define _KI 0.5   // integral gain (us per mm, per sample)
+#define _KP 17.0  // proportional gain (us per mm)
+#define _KD 740.0 // derivative gain (us per mm/sample)
+#define _KI 0.28  // integral gain (us per mm, per sample)
 
-// Integrator: works only near the target, with a clamped error and a clamped sum (anti-windup)
-#define _ITERM_ZONE   60    // integrate only while |error| < this (mm)
+// Integrator: works only near the target while slow, with clamped error/sum and saturation anti-windup
+#define _ITERM_ZONE   18    // integrate only while |error| < this (mm)
 #define _ITERM_ERRMAX 10    // error fed to the integrator is clamped to +-this (mm)
-#define _ITERM_MAX    700   // |iterm| limit (us)
-#define _ITERM_DEAD   3.0   // do not integrate while |error| < this (mm): inside the allowed band, leave the ball alone
-#define _ITERM_NEAR   0     // starting iterm for the 55 mm target (then remembered from the last visit)
-#define _ITERM_FAR    0     // starting iterm for the 255 mm target (then remembered from the last visit)
+#define _ITERM_MAX    320   // |iterm| limit (us)
+#define _ITERM_DEAD   3.7   // do not integrate while |error| < this (mm): inside the allowed band, leave the ball alone
+#define _ITERM_DMAX   0.8   // integrate only while |d_filtered| < this (mm/sample): avoid transient windup
+#define _ITERM_NEAR   110   // starting iterm for the 55 mm target (then remembered from the last visit)
+#define _ITERM_FAR    -150  // starting iterm for the 255 mm target (then remembered from the last visit)
 
-// Derivative: low-pass filtered, full strength near the target and weaker far away (brake later)
-#define _D_BETA     0.4     // EMA weight of the newest distance step
-#define _D_NEAR     25      // full D gain while |error| <= this (mm)
-#define _D_FAR      60      // scaled D gain while |error| >= this (mm)
-#define _D_FAR_OUT  1.0     // D scale when the target is farther than the ball
-#define _D_FAR_IN   0.45    // D scale when the target is nearer than the ball
+// Derivative: low-pass filtered, full strength near the target and scaled far away
+#define _D_BETA     0.32    // EMA weight of the newest distance step
+#define _D_NEAR     18      // full D gain while |error| <= this (mm)
+#define _D_FAR      85      // scaled D gain while |error| >= this (mm)
+#define _D_FAR_OUT  1.86    // D scale when the target is farther than the ball
+#define _D_FAR_IN   0.25    // D scale when the target is nearer than the ball
 
 // Sensor: a reading that jumps more than this from the estimate is ignored (servo noise spikes)
-#define _GLITCH_MM    30
-#define _GLITCH_HOLD  8     // ...for at most this many samples in a row
-#define _IR_SAMPLES   100
+#define _GLITCH_MM    35
+#define _GLITCH_HOLD  6     // ...for at most this many samples in a row
+#define _IR_SAMPLES   60
 
 // global variables
 
@@ -100,6 +101,8 @@ void setup() {
 
   // initialize serial port
   Serial.begin(1000000);
+
+  dist_ema = volt_to_distance(ir_sensor_mean(_IR_SAMPLES));
 }
 
 void loop() {
@@ -194,11 +197,16 @@ void loop() {
     }
     dterm = _KD * d_scale * d_filtered;
 
-    if (error_abs < _ITERM_ZONE && error_abs >= _ITERM_DEAD) {
-      float error_i = error_f;
-      if (error_i > _ITERM_ERRMAX)  error_i = _ITERM_ERRMAX;
-      if (error_i < -_ITERM_ERRMAX) error_i = -_ITERM_ERRMAX;
-      iterm += _KI * error_i;
+    int raw_duty = _DUTY_NEU + (int)(pterm + dterm + iterm);
+    if (error_abs < _ITERM_ZONE && error_abs >= _ITERM_DEAD && fabs(d_filtered) < _ITERM_DMAX) {
+      bool sat_hi = (raw_duty >= _DUTY_MAX && error_f > 0);
+      bool sat_lo = (raw_duty <= _DUTY_MIN && error_f < 0);
+      if (!sat_hi && !sat_lo) {
+        float error_i = error_f;
+        if (error_i > _ITERM_ERRMAX)  error_i = _ITERM_ERRMAX;
+        if (error_i < -_ITERM_ERRMAX) error_i = -_ITERM_ERRMAX;
+        iterm += _KI * error_i;
+      }
     }
     if (iterm > _ITERM_MAX)  iterm = _ITERM_MAX;
     if (iterm < -_ITERM_MAX) iterm = -_ITERM_MAX;
@@ -270,11 +278,30 @@ void loop() {
 }
 /////////////////////////////////////////////////////////////////////////
 
+// curve_fitting: linear interpolation 0-10 cm (1 cm step) + rational A/(ADC-B)+C above 10 cm, RMSE 10.47 mm
 float volt_to_distance(float a_value)
 {
-  // Replace next line into your own equation
-  // return (6762.0 / (a_value - 9) - 4.0) * 10.0; 
-  return 992.5 - 5.459 * a_value + 1.061E-02 * a_value * a_value - 7.043E-06 * a_value * a_value * a_value; // 11-1 cubic fit
+  // ADC at 0, 10, 20, ..., 100 mm
+  static const float adc_tab[11] = {631.0, 571.3, 518.4, 476.5, 436.1, 417.9, 384.8, 369.6, 358.5, 351.3, 343.6};
+  float x = a_value;
+
+  if (x >= adc_tab[10]) {
+    // 0-100 mm: straight line between the two neighbouring points
+    for (int i = 10; i > 0; i--) {
+      float x0 = adc_tab[i - 1], x1 = adc_tab[i];
+      if ((x >= x0 && x <= x1) || (x >= x1 && x <= x0)) {
+        if (x1 == x0) return i * 10.0;
+        return (i - 1) * 10.0 + 10.0 * (x - x0) / (x1 - x0);
+      }
+    }
+    // closer than the table can tell: the point with the largest ADC
+    int i_max = 0;
+    for (int i = 1; i < 11; i++)
+      if (adc_tab[i] > adc_tab[i_max]) i_max = i;
+    return i_max * 10.0;
+  }
+  // above 100 mm: rational fit
+  return 9.540266E+04 / (x - -3.404610E+01) + -1.526244E+02;
 }
 
 int compare(const void *a, const void *b);
